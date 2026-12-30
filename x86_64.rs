@@ -1,5 +1,64 @@
 // Single-core x86-64 bring-up. The host supplies the initial page map.
 #![no_std]
+pub mod block;
+pub mod console;
+pub mod net;
+
+/// Drain available COM1 bytes without blocking the scheduler.
+/// # Safety
+/// Caller owns the UART.
+pub unsafe fn serial_read(out: &mut [u8]) -> usize {
+    unsafe fn input(port: u16) -> u8 {
+        let byte;
+        unsafe { asm!("in al, dx", in("dx") port, out("al") byte) }
+        byte
+    }
+    let mut n = 0;
+    while n < out.len() && unsafe { input(0x3fd) } & 1 != 0 {
+        out[n] = unsafe { input(0x3f8) };
+        n += 1;
+    }
+    n
+}
+/// # Safety
+/// The caller owns COM1.
+pub unsafe fn serial_ready() -> bool {
+    let status: u8;
+    unsafe { asm!("in al, dx", in("dx") 0x3fdu16, out("al") status) }
+    status & 1 != 0
+}
+
+/// Sleep only after checking all armed sources with interrupts masked.
+/// # Safety
+/// Single CPU, installed gates, exclusive PIC and COM1 access.
+pub unsafe fn idle(nic: Option<&net::Net>, serial: bool) {
+    unsafe {
+        let mut mask = 0xfe;
+        if let Some(irq) = nic.and_then(net::Net::arm) {
+            out(0xa1, !(1 << (irq - 8)));
+            mask &= !4;
+        }
+        if serial {
+            out(0x3fc, 0x0b);
+            out(0x3f9, 1);
+            mask &= !16;
+        }
+        out(0x21, mask);
+        if !nic.is_some_and(net::Net::ready) && !(serial && serial_ready()) {
+            asm!("sti", "hlt", "cli");
+        }
+        out(0x21, 0xfe);
+        out(0xa1, 0xff);
+        if serial {
+            out(0x3f9, 0);
+        }
+        if let Some(net) = nic {
+            net.disarm();
+        }
+    }
+}
+
+mod virtio;
 use core::arch::{asm, global_asm};
 
 global_asm!(
@@ -79,20 +138,28 @@ struct Idtr {
     base: usize,
 }
 
-static mut GATES: [u128; 33] = [0; 33];
+static mut GATES: [u128; 48] = [0; 48];
 
 /// Install once at boot with interrupts off. The host must set privilege_stack
 /// before entering ring 3. All handlers must reside in supervisor mappings.
-pub unsafe fn install_gates(syscall: usize, fault: usize, with_error: usize, timer: usize) {
+pub unsafe fn install_gates(
+    syscall: usize,
+    fault: usize,
+    with_error: usize,
+    timer: usize,
+    device: usize,
+) {
     unsafe {
         let base = &raw const task_state as u64;
         assert!(base < 0x1000000);
         (&raw mut task_descriptor).write(0x890000000067 | (base << 16));
         asm!("ltr ax", in("ax") 40u16);
-        for vector in 0..33 {
+        for vector in 0..48 {
             let has_error = matches!(vector, 8 | 10..=14 | 17 | 21 | 29 | 30);
             let handler = if vector == 32 {
                 timer
+            } else if vector > 32 {
+                device
             } else if has_error {
                 with_error
             } else {
@@ -101,7 +168,7 @@ pub unsafe fn install_gates(syscall: usize, fault: usize, with_error: usize, tim
             GATES[vector] = 0x8e0000080000 | (handler & 0xffff) | ((handler & !0xffff) << 32);
         }
         let table = Idtr {
-            limit: 527,
+            limit: 767,
             base: &raw const GATES as usize,
         };
         asm!("lidt [{}]", in(reg) &table);
@@ -138,4 +205,14 @@ pub unsafe fn start_ticks() {
             out(port, value);
         }
     }
+}
+
+/// Switch to an aligned physical page root. Both maps must cover the executing
+/// kernel and its stack at the same addresses. Return the previous root.
+pub unsafe fn switch_root(root: usize) -> usize {
+    let previous;
+    unsafe {
+        asm!("mov {old}, cr3", "mov cr3, {new}", old=out(reg) previous, new=in(reg) root, options(nostack));
+    }
+    previous
 }
