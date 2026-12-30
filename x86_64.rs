@@ -3,6 +3,9 @@
 pub mod block;
 pub mod console;
 pub mod net;
+pub mod media;
+pub mod gpu;
+pub mod sound;
 
 /// Drain available COM1 bytes without blocking the scheduler.
 /// # Safety

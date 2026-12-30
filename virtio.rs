@@ -3,7 +3,7 @@ use core::{
     arch::asm,
     ptr::{read_volatile, write_volatile},
 };
-fn config(id: u32, offset: u32) -> u32 {
+pub(crate) fn config(id: u32, offset: u32) -> u32 {
     let value;
     unsafe {
         asm!("out dx,eax","mov dx,0xcfc","in eax,dx",inout("dx") 0xcf8u16=>_,inout("eax") (id|offset)=>value);
